@@ -29,7 +29,73 @@ function stopRecord(){if(!active||active.rec.state==='inactive')return;active.du
 function ext(type){return type.includes('mp4')||type.includes('aac')?'m4a':type.includes('ogg')?'ogg':type.includes('wav')?'wav':type.includes('mpeg')?'mp3':'webm'}
 async function finishRecord(a){clearInterval(a.tick);clearInterval(a.meter);a.stream.getTracks().forEach(t=>t.stop());a.ctx?.close().catch(()=>{});a.wake?.release().catch(()=>{});let type=a.rec.mimeType||a.chunks[0]?.type||'application/octet-stream',blob=new Blob(a.chunks,{type});let song=songs.find(s=>s.id===a.songId);let r={id:uid(),title:a.kind==='session'?'Bandprobe – '+new Date().toLocaleString('de-DE'):song?`${song.title} – Take ${records.filter(r=>r.songId===song.id).length+1}`:'Freie Aufnahme',kind:a.kind,songId:a.songId,created:Date.now(),duration:a.duration??(performance.now()-a.start)/1000,notes:a.notes,blob,ext:ext(type)};try{if(!blob.size)throw Error('Aufnahme enthält keine Audiodaten.');await write('recordings',r);await reload();report('Aufnahme gespeichert. Im Archiv findest du sie wieder.')}catch(e){report('Speichern fehlgeschlagen: '+e.message);if(blob.size)download(blob,'RiffLog-Notfall.'+r.ext)}finally{active=null;setBusy(false);$('recordButton').disabled=false;$('recordButton').textContent='●';$('recordButton').setAttribute('aria-label','Aufnahme starten');$('recordStatus').textContent='Bereit zur Aufnahme';$('meterFill').style.width='0%'}}
 function download(blob,name){let u=URL.createObjectURL(blob),a=el('a');a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}
-function renderArchive(){releaseAudio();let l=$('recordList');l.replaceChildren();let filter=$('archiveFilter').value;let shown=records.filter(r=>filter==='all'||r.kind===filter);if(!shown.length)l.append(el('p','Noch keine passenden Aufnahmen.','muted'));for(const r of shown){let b=el('div',null,'item');b.append(el('h3',r.title),el('p',`${new Date(r.created).toLocaleString('de-DE')} · ${fmt(r.duration||0)} · ${songs.find(s=>s.id===r.songId)?.title||'Nicht zugeordnet'}`,'muted'));let audio=el('audio');audio.controls=true;audio.preload='none';let url=URL.createObjectURL(r.blob);urls.push(url);audio.src=url;b.append(audio);for(const n of r.notes||[]){let line=el('div',null,'notesLine');line.append(button(fmt(n.time),()=>{audio.currentTime=n.time;audio.play().catch(report)}),el('span',n.text));b.append(line)}b.append(selectField('Song zuordnen',[['','Nicht zugeordnet'],...songs.map(s=>[s.id,s.title])],r.songId||'',async v=>{r.songId=v||null;await write('recordings',r);await reload()}));let row=el('div',null,'inline');row.append(button('Audio exportieren',()=>download(r.blob,r.title.replace(/[\\/:*?"<>|]/g,'-')+'.'+r.ext)),button('Löschen',async()=>{if(confirm('Aufnahme endgültig löschen?')){await write('recordings',r.id,true);await reload()}},'danger'));b.append(row);l.append(b)}}
+// Update only the requested recording field, preserving the original audio and metadata.
+function updateRecording(id, changes){
+    return new Promise((ok,no)=>{
+        const t=db.transaction('recordings','readwrite');
+        const store=t.objectStore('recordings');
+        const request=store.get(id);
+        let missing=false;
+        request.onsuccess=()=>{
+            if(!request.result){missing=true;t.abort();return}
+            store.put({...request.result,...changes});
+        };
+        t.oncomplete=()=>ok();
+        t.onerror=()=>no(t.error||Error('Änderung konnte nicht gespeichert werden.'));
+        t.onabort=()=>no(missing?Error('Diese Aufnahme ist nicht mehr vorhanden.'):t.error||Error('Änderung abgebrochen.'));
+    });
+}
+function renderArchive(){
+    releaseAudio();
+    const l=$('recordList');l.replaceChildren();
+    const filter=$('archiveFilter').value;
+    const shown=records.filter(r=>filter==='all'||r.kind===filter);
+    if(!shown.length)l.append(el('p','Noch keine passenden Aufnahmen.','muted'));
+    for(const r of shown){
+        const b=el('div',null,'item');
+        const heading=el('h3',r.title);heading.style.overflowWrap='anywhere';
+        b.append(heading,el('p',`${new Date(r.created).toLocaleString('de-DE')} · ${fmt(r.duration||0)} · ${songs.find(s=>s.id===r.songId)?.title||'Nicht zugeordnet'}`,'muted'));
+        const audio=el('audio');audio.controls=true;audio.preload='none';
+        const url=URL.createObjectURL(r.blob);urls.push(url);audio.src=url;b.append(audio);
+        for(const n of r.notes||[]){
+            const line=el('div',null,'notesLine');
+            line.append(button(fmt(n.time),()=>{audio.currentTime=n.time;audio.play().catch(report)}),el('span',n.text));b.append(line);
+        }
+        b.append(selectField('Song zuordnen',[['','Nicht zugeordnet'],...songs.map(s=>[s.id,s.title])],r.songId||'',v=>{
+            updateRecording(r.id,{songId:v||null}).then(reload).catch(report);
+        }));
+        const row=el('div',null,'inline');
+        const editor=el('div',null,'panel');editor.hidden=true;editor.style.marginTop='12px';
+        const label=el('label','Neuer Name der Aufnahme');
+        const input=el('input');input.type='text';input.value=r.title;input.autocomplete='off';
+        label.append(input);editor.append(label);
+        const error=el('p',null,'muted');error.setAttribute('role','status');error.hidden=true;
+        const rename=button('Umbenennen',()=>{
+            clearNotice();input.value=r.title;error.hidden=true;editor.hidden=false;row.hidden=true;input.focus();input.select();
+        });
+        let saving=false;
+        const save=button('Speichern',async()=>{
+            if(saving)return;
+            const title=input.value.trim();
+            if(!title){error.textContent='Bitte einen Namen eingeben.';error.hidden=false;input.focus();return}
+            saving=true;save.disabled=true;cancel.disabled=true;input.disabled=true;
+            try{await updateRecording(r.id,{title});await reload();report('Aufnahme umbenannt.');}
+            catch(e){error.textContent=e.message;error.hidden=false;}
+            finally{saving=false;save.disabled=false;cancel.disabled=false;input.disabled=false;}
+        },'primary');
+        const cancel=button('Abbrechen',()=>{editor.hidden=true;row.hidden=false;rename.focus()});
+        input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();save.click()}if(e.key==='Escape'){e.preventDefault();cancel.click()}});
+        const editActions=el('div',null,'inline');editActions.append(save,cancel);editor.append(error,editActions);
+        const remove=button('Löschen',async()=>{
+            if(!confirm(`„${r.title}“ endgültig löschen? Die Audiodatei und ihre Markierungen werden gelöscht. Der zugeordnete Song bleibt erhalten.`))return;
+            remove.disabled=true;rename.disabled=true;
+            try{await write('recordings',r.id,true);await reload();report('Aufnahme gelöscht.');}
+            finally{remove.disabled=false;rename.disabled=false;}
+        },'danger');
+        row.append(button('Audio exportieren',()=>download(r.blob,r.title.replace(/[\\/:*?"<>|]/g,'-')+'.'+r.ext)),rename,remove);
+        b.append(row,editor);l.append(b);
+    }
+}
 function renderSettings(){let p=$('markerSettings');p.replaceChildren();markers.forEach((m,i)=>p.append(field(`Markierung ${i+1}`,m,v=>markers[i]=v)))}
 function asDataURL(blob){return new Promise((ok,no)=>{let r=new FileReader();r.onload=()=>ok(r.result);r.onerror=()=>no(r.error);r.readAsDataURL(blob)})}
 async function backup(){if(!confirm('Backup enthält alle Audiodateien und kann groß werden. Fortfahren?'))return;let out=[];for(const r of records){let {blob,...meta}=r;out.push({...meta,data:await asDataURL(blob)})}download(new Blob([JSON.stringify({version:1,songs,records:out,markers})],{type:'application/json'}),'RiffLog-Backup-'+new Date().toISOString().slice(0,10)+'.json');report('Backup exportiert.')}
